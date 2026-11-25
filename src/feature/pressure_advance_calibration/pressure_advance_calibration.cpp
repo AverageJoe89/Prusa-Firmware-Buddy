@@ -62,16 +62,25 @@ namespace {
     /// on the heat the flow takes.
     constexpr float lead_in_duration_s = 2.5f;
 
-    /// The test repeats cycles of a high and a low flow step after the lead-in. The first cycles count
-    /// as priming until the load difference between the flow rates repeats in two consecutive cycles;
-    /// only the cycles after that are evaluated.
-    constexpr int min_priming_cycles = 2;
-    constexpr int max_priming_cycles = 5;
-    constexpr int measured_cycles = 5;
-    constexpr int max_cycles = max_priming_cycles + measured_cycles;
+    /// The test repeats cycles of a high and a low flow step after the lead-in. The first cycle starts
+    /// from the lead-in flow and is not evaluated. The cycles after it run until a series of them that
+    /// does not drift anymore determines the result precisely enough.
+    constexpr int min_measured_cycles = 5;
+    constexpr int max_cycles = 12;
 
-    /// Relative difference of the load steps of consecutive cycles up to which the nozzle counts as primed
-    constexpr float primed_load_step_tolerance = 0.1f;
+    /// Cycles queued beyond the running one; the next decision comes before they run out
+    constexpr int cycles_queued_ahead = 1;
+
+    /// Relative standard error of the result at which the test stops adding cycles
+    constexpr float target_uncertainty = 0.02f;
+
+    /// Relative standard error of the result above which it is rejected
+    constexpr float max_uncertainty = 0.05f;
+
+    /// The measured cycles drift when a value changes over them by more than this fraction of its mean
+    /// and the change is significant against the scatter [standard errors of the slope]
+    constexpr float max_drift = 0.05f;
+    constexpr float drift_significance = 2.f;
 
     /// Step durations are multiplied by this when the response turned out to be too slow
     constexpr float slow_retry_scale = 2.f;
@@ -82,9 +91,6 @@ namespace {
     /// Plausible range of the result [s]
     constexpr float min_pressure_advance = 0.004f;
     constexpr float max_pressure_advance = 0.3f;
-
-    /// Relative spread of the time constants above which the measurement is rejected
-    constexpr float max_spread = 0.25f;
 
     /// The load difference between the flow rates has to exceed both [g] and [plateau noise]
     constexpr float min_load_step_g = 30.f;
@@ -116,7 +122,7 @@ namespace {
     StepResponseAnalyzer analyzer;
     std::atomic<StepResponseAnalyzer *> active_analyzer = nullptr;
 
-    /// The lead-in and all the cycles the test may need; how many of them run depends on the priming
+    /// The lead-in and all the cycles the test may need; how many of them run depends on the measured values
     struct Plan {
         std::array<StepResponseAnalyzer::Segment, StepResponseAnalyzer::max_segments> segments;
         size_t count = 0;
@@ -155,6 +161,11 @@ namespace {
     }
     static_assert(high_segment(max_cycles) <= StepResponseAnalyzer::max_segments);
 
+    /// Number of cycles with both segments among the given number of segments
+    int finished_cycles(size_t segments) {
+        return segments > 0 ? static_cast<int>((segments - 1) / 2) : 0;
+    }
+
     void wait_ms(uint32_t ms) {
         const uint32_t start = ticks_ms();
         while (ticks_diff(ticks_ms(), start) < static_cast<int32_t>(ms)) {
@@ -171,41 +182,191 @@ namespace {
         return (values.size() % 2) ? values[mid] : 0.5f * (values[mid - 1] + values[mid]);
     }
 
-    /// Median absolute deviation relative to the median
-    float relative_spread(std::span<const float> values, float center) {
-        std::array<float, StepResponseAnalyzer::max_segments> deviations;
-        for (size_t i = 0; i < values.size(); ++i) {
-            deviations[i] = std::abs(values[i] - center);
+    /// Determined values, in the order they were added
+    struct Values {
+        std::array<float, StepResponseAnalyzer::max_segments> values;
+        size_t count = 0;
+
+        void add(float value) {
+            if (std::isfinite(value)) {
+                values[count++] = value;
+            }
         }
-        return median({ deviations.data(), values.size() }) / center;
+
+        std::span<float> span() { return { values.data(), count }; }
+    };
+
+    /// Determined values of the cycles
+    struct Series {
+        std::array<float, max_cycles> cycles;
+        std::array<float, max_cycles> values;
+        size_t count = 0;
+
+        void add(int cycle, float value) {
+            if (std::isfinite(value)) {
+                cycles[count] = cycle;
+                values[count] = value;
+                ++count;
+            }
+        }
+
+        std::span<const float> span() const { return { values.data(), count }; }
+    };
+
+    struct Estimate {
+        float value = NAN;
+        float standard_error = NAN;
+    };
+
+    /// Mean of the values without the lowest and the highest fifth of them, robust against single
+    /// outliers. The standard error comes from the winsorized variance (Tukey and McLaughlin).
+    Estimate trimmed_mean(std::span<const float> values) {
+        const size_t n = values.size();
+        if (n < 2) {
+            return {};
+        }
+        std::array<float, max_cycles> sorted;
+        std::copy(values.begin(), values.end(), sorted.begin());
+        std::sort(sorted.begin(), sorted.begin() + n);
+        const size_t trimmed = n / 5;
+        const size_t kept = n - 2 * trimmed;
+        const float low = sorted[trimmed];
+        const float high = sorted[n - 1 - trimmed];
+
+        float kept_sum = 0;
+        float winsorized_sum = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (i >= trimmed && i < n - trimmed) {
+                kept_sum += sorted[i];
+            }
+            winsorized_sum += std::clamp(sorted[i], low, high);
+        }
+        const float winsorized_mean = winsorized_sum / n;
+        float winsorized_square_sum = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float deviation = std::clamp(sorted[i], low, high) - winsorized_mean;
+            winsorized_square_sum += deviation * deviation;
+        }
+        const float winsorized_deviation = std::sqrt(winsorized_square_sum / (n - 1));
+        return {
+            .value = kept_sum / kept,
+            .standard_error = winsorized_deviation * n / (kept * std::sqrt(static_cast<float>(n))),
+        };
     }
 
-    /// Collected values of one step direction
-    struct Steps {
-        std::array<float, StepResponseAnalyzer::max_segments> taus;
-        size_t tau_count = 0;
-        std::array<float, StepResponseAnalyzer::max_segments> load_steps;
-        size_t load_step_count = 0;
+    /// The values change over the cycles by more than the tolerance and more than their scatter explains
+    bool drifts(const Series &series) {
+        const size_t n = series.count;
+        if (n < 3) {
+            return false;
+        }
+        float mean_cycle = 0;
+        float mean_value = 0;
+        for (size_t i = 0; i < n; ++i) {
+            mean_cycle += series.cycles[i];
+            mean_value += series.values[i];
+        }
+        mean_cycle /= n;
+        mean_value /= n;
 
-        std::span<float> tau_span() { return { taus.data(), tau_count }; }
-        std::span<float> load_step_span() { return { load_steps.data(), load_step_count }; }
+        float cycle_square_sum = 0;
+        float product_sum = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float cycle = series.cycles[i] - mean_cycle;
+            cycle_square_sum += cycle * cycle;
+            product_sum += cycle * (series.values[i] - mean_value);
+        }
+        const float slope = product_sum / cycle_square_sum;
+
+        float residual_square_sum = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float residual = series.values[i] - mean_value - slope * (series.cycles[i] - mean_cycle);
+            residual_square_sum += residual * residual;
+        }
+        const float slope_error = std::sqrt(residual_square_sum / (n - 2) / cycle_square_sum);
+
+        const float change = std::abs(slope) * (series.cycles[n - 1] - series.cycles[0]);
+        return change > max_drift * std::abs(mean_value) && std::abs(slope) > drift_significance * slope_error;
+    }
+
+    /// Cycles the result is computed from
+    struct Window {
+        int first_cycle = 0;
+        int cycles = 0;
+        Estimate tau_rising;
+        Estimate tau_falling;
+        float pressure_advance = NAN;
+        /// Relative standard error of the pressure advance
+        float uncertainty = INFINITY;
     };
+
+    /// The longest series of measured cycles up to the last finished one in which nothing drifts.
+    /// nullopt when there is no such series of the minimum length yet.
+    std::optional<Window> find_window(std::span<const StepResponseAnalyzer::SegmentResult> segments) {
+        const int cycles = finished_cycles(segments.size());
+        // The first cycle starts from the lead-in flow
+        for (int first = 1; first + min_measured_cycles <= cycles; ++first) {
+            Series rising, falling, load_steps;
+            for (int cycle = first; cycle < cycles; ++cycle) {
+                const auto &high = segments[high_segment(cycle)];
+                const auto &low = segments[high_segment(cycle) + 1];
+                rising.add(cycle, high.tau_s);
+                falling.add(cycle, low.tau_s);
+                load_steps.add(cycle, high.level - low.level);
+            }
+            if (drifts(rising) || drifts(falling) || drifts(load_steps)) {
+                continue;
+            }
+
+            Window window;
+            window.first_cycle = first;
+            window.cycles = cycles - first;
+            if (rising.count >= min_steps && falling.count >= min_steps) {
+                window.tau_rising = trimmed_mean(rising.span());
+                window.tau_falling = trimmed_mean(falling.span());
+                const float up = window.tau_rising.value;
+                const float down = window.tau_falling.value;
+                window.pressure_advance = combine_time_constants(up, down);
+                if (std::isfinite(window.pressure_advance)) {
+                    // Propagated through the combination of the two
+                    window.uncertainty = std::hypot(down / (up + down) * window.tau_rising.standard_error / up,
+                        up / (up + down) * window.tau_falling.standard_error / down);
+                }
+            }
+            return window;
+        }
+        return std::nullopt;
+    }
+
+    /// The window the result is computed from: the one up to the last finished cycle, or one that ends
+    /// earlier when the cycles after it drift or scatter. A cycle that ran after the decision to stop
+    /// may do that. When no window passes, the latest one there is, for the report.
+    std::optional<Window> evaluated_window(std::span<const StepResponseAnalyzer::SegmentResult> segments) {
+        std::optional<Window> latest;
+        for (int end = finished_cycles(segments.size()); end > min_measured_cycles; --end) {
+            const auto window = find_window(segments.first(high_segment(end)));
+            if (window && window->uncertainty <= max_uncertainty) {
+                return window;
+            }
+            if (!latest) {
+                latest = window;
+            }
+        }
+        return latest;
+    }
+
+    bool too_slow(const Window &window, const Plan &plan) {
+        return window.tau_rising.value > max_tau_fraction * plan.high_duration_s || window.tau_falling.value > max_tau_fraction * plan.low_duration_s;
+    }
 
     /// What the test extruded
     struct Run {
         /// Number of segments of the plan that ran
         size_t segments = 0;
-        /// Cycles at the start that primed the nozzle; nullopt when the load steps did not settle
-        std::optional<int> priming_cycles;
     };
 
-    /// Load difference between the high and the low flow step of a cycle [g]
-    float cycle_load_step(std::span<const StepResponseAnalyzer::SegmentResult> segments, int cycle) {
-        return segments[high_segment(cycle)].level - segments[high_segment(cycle) + 1].level;
-    }
-
-    /// Runs the test moves and feeds the load cell samples to the analyzer. Adds cycles while the
-    /// nozzle is still priming, so that the measured cycles follow without a pause.
+    /// Runs the test moves and feeds the load cell samples to the analyzer. Adds cycles until the
+    /// measured ones determine the result, so that they follow each other without a pause.
     Error measure(const Plan &plan, const Hotend &hotend, const Callbacks &callbacks, Run &run) {
         planner.synchronize();
 
@@ -231,25 +392,33 @@ namespace {
                 queued_length_mm += segment.length_mm;
             }
         };
-        queue_cycles(min_priming_cycles + measured_cycles);
+        // The first cycle is not evaluated
+        queue_cycles(1 + min_measured_cycles);
 
-        // Each finished cycle is compared with the previous one. The decision comes at least a cycle
-        // before the queued moves run out.
-        int compared_cycle = min_priming_cycles - 1;
-        const auto check_priming = [&] {
+        // Decided after each finished cycle, while the running one and the queued ones extrude
+        int checked_cycles = 0;
+        bool enough_cycles = false;
+        const auto check_cycles = [&] {
             const auto finished = analyzer.results();
-            while (!run.priming_cycles && compared_cycle < max_priming_cycles && finished.size() >= high_segment(compared_cycle + 1)) {
-                const float previous = cycle_load_step(finished, compared_cycle - 1);
-                const float current = cycle_load_step(finished, compared_cycle);
-                if (std::abs(current - previous) <= primed_load_step_tolerance * std::max(std::abs(previous), std::abs(current))) {
-                    run.priming_cycles = compared_cycle + 1;
-                    log_info(PressureAdvanceCalibration, "primed after %d cycles, load step %.1f g, previous %.1f g",
-                        *run.priming_cycles, static_cast<double>(current), static_cast<double>(previous));
-                    queue_cycles(*run.priming_cycles + measured_cycles);
-                }
-                ++compared_cycle;
+            const int cycles = finished_cycles(finished.size());
+            if (enough_cycles || cycles == checked_cycles) {
+                return;
+            }
+            checked_cycles = cycles;
+            const auto window = find_window(finished);
+            if (window && (window->uncertainty <= target_uncertainty || too_slow(*window, plan))) {
+                enough_cycles = true;
+                log_info(PressureAdvanceCalibration, "enough cycles after %d: measured from cycle %d, uncertainty %.1f %%",
+                    cycles, window->first_cycle, static_cast<double>(window->uncertainty * 100.f));
+            } else {
+                queue_cycles(cycles + 1 + cycles_queued_ahead);
             }
         };
+
+        float plan_duration_s = 0;
+        for (const auto &segment : plan.span()) {
+            plan_duration_s += segment.duration_s;
+        }
 
         float min_temperature = INFINITY;
         float max_temperature = -INFINITY;
@@ -258,15 +427,15 @@ namespace {
         bool timed_out = false;
         uint8_t progress = 0;
         while (planner.busy()) {
-            check_priming();
+            check_cycles();
             if (const float temperature = hotend.nozzle_temp().value_or(NAN); std::isfinite(temperature)) {
                 min_temperature = std::min(min_temperature, temperature);
                 max_temperature = std::max(max_temperature, temperature);
             }
             const uint32_t elapsed_ms = ticks_ms() - start_ms;
             if (callbacks.on_progress) {
-                // The run may get longer, the progress must not go back
-                progress = std::max(progress, static_cast<uint8_t>(std::min(99.f, elapsed_ms / (queued_duration_s * 10.f))));
+                // The run may end before the plan does, the progress must not go back
+                progress = std::max(progress, static_cast<uint8_t>(std::min(99.f, elapsed_ms / (plan_duration_s * 10.f))));
                 std::ignore = callbacks.on_progress(Stage::measuring, progress);
             }
             if (elapsed_ms > static_cast<uint32_t>(queued_duration_s * 2000.f) + 5000) {
@@ -292,21 +461,13 @@ namespace {
             log_error(PressureAdvanceCalibration, "incomplete run (queued %d, timeout %d, segments %u/%u)", queued, timed_out, analyzer.results().size(), run.segments);
             return Error::measurement_failed;
         }
-        if (!run.priming_cycles) {
-            log_warning(PressureAdvanceCalibration, "load steps did not settle within %d cycles", max_priming_cycles);
-            return Error::inconsistent;
-        }
         return Error::none;
     }
 
     Result evaluate(const Plan &plan, const Run &run) {
         // The analyzer also finalizes the segment after the last one that ran
         const auto segments = analyzer.results().first(run.segments);
-        const size_t warmup_segments = high_segment(*run.priming_cycles);
-
-        Steps rising, falling;
-        std::array<float, StepResponseAnalyzer::max_segments> noises;
-        size_t noise_count = 0;
+        const int cycles = finished_cycles(segments.size());
 
         for (size_t i = 0; i < segments.size(); ++i) {
             const auto &segment = segments[i];
@@ -318,30 +479,26 @@ namespace {
                 i, segment.rising ? "up" : "down", static_cast<double>(segment.tau_s), static_cast<double>(segment.level),
                 static_cast<double>(segment.noise), segment.fit_samples, lag_taus.str_nocheck());
             wait_ms(log_line_spacing_ms);
+        }
 
-            if (i < warmup_segments) {
-                continue;
-            }
-            Steps &steps = segment.rising ? rising : falling;
-            if (std::isfinite(segment.tau_s)) {
-                steps.taus[steps.tau_count++] = segment.tau_s;
-            }
-            const float load_step = segment.level - segments[i - 1].level;
-            if (std::isfinite(load_step)) {
-                steps.load_steps[steps.load_step_count++] = load_step;
-            }
-            if (std::isfinite(segment.noise)) {
-                noises[noise_count++] = segment.noise;
-            }
+        Values load_steps_rising, load_steps_falling, noises;
+        for (int cycle = 1; cycle < cycles; ++cycle) {
+            const auto &previous_low = segments[high_segment(cycle) - 1];
+            const auto &high = segments[high_segment(cycle)];
+            const auto &low = segments[high_segment(cycle) + 1];
+            load_steps_rising.add(high.level - previous_low.level);
+            load_steps_falling.add(low.level - high.level);
+            noises.add(high.noise);
+            noises.add(low.noise);
         }
 
         Result result;
 
         // The load has to follow the flow: up on the rising steps, down on the falling ones
         // (or the other way around, depending on the load cell orientation)
-        const float load_step_rising = median(rising.load_step_span());
-        const float load_step_falling = median(falling.load_step_span());
-        const float noise = median({ noises.data(), noise_count });
+        const float load_step_rising = median(load_steps_rising.span());
+        const float load_step_falling = median(load_steps_falling.span());
+        const float noise = median(noises.span());
         result.load_step = 0.5f * std::abs(load_step_rising - load_step_falling);
         const float min_load_step = std::max(min_load_step_g, min_load_step_to_noise * noise);
         log_info(PressureAdvanceCalibration, "load step up %.1f g, down %.1f g, noise %.2f g",
@@ -353,23 +510,31 @@ namespace {
             return result;
         }
 
-        if (rising.tau_count < min_steps || falling.tau_count < min_steps) {
+        const auto window = evaluated_window(segments);
+        if (!window) {
+            log_warning(PressureAdvanceCalibration, "the response kept drifting during %d cycles", cycles);
+            result.error = Error::inconsistent;
+            return result;
+        }
+        if (!std::isfinite(window->pressure_advance)) {
+            log_warning(PressureAdvanceCalibration, "too few steps with a time constant");
             result.error = Error::inconsistent;
             return result;
         }
 
-        result.tau_rising = median(rising.tau_span());
-        result.tau_falling = median(falling.tau_span());
-        result.spread = std::max(relative_spread(rising.tau_span(), result.tau_rising), relative_spread(falling.tau_span(), result.tau_falling));
-        result.pressure_advance = combine_time_constants(result.tau_rising, result.tau_falling);
-        log_info(PressureAdvanceCalibration, "tau up %.4f s, down %.4f s, spread %.2f, pressure advance %.4f s",
-            static_cast<double>(result.tau_rising), static_cast<double>(result.tau_falling), static_cast<double>(result.spread),
-            static_cast<double>(result.pressure_advance));
+        result.tau_rising = window->tau_rising.value;
+        result.tau_falling = window->tau_falling.value;
+        result.pressure_advance = window->pressure_advance;
+        result.uncertainty = window->uncertainty * window->pressure_advance;
+        result.cycles = window->cycles;
+        log_info(PressureAdvanceCalibration, "cycles %d to %d: tau up %.4f s, down %.4f s, pressure advance %.4f s +- %.4f s",
+            window->first_cycle, window->first_cycle + window->cycles - 1, static_cast<double>(result.tau_rising),
+            static_cast<double>(result.tau_falling), static_cast<double>(result.pressure_advance), static_cast<double>(result.uncertainty));
         wait_ms(log_line_spacing_ms);
 
-        if (result.spread > max_spread) {
+        if (window->uncertainty > max_uncertainty) {
             result.error = Error::inconsistent;
-        } else if (result.tau_rising > max_tau_fraction * plan.high_duration_s || result.tau_falling > max_tau_fraction * plan.low_duration_s) {
+        } else if (too_slow(*window, plan)) {
             result.error = Error::too_slow;
         } else if (!(result.pressure_advance >= min_pressure_advance && result.pressure_advance <= max_pressure_advance)) {
             result.error = Error::out_of_range;

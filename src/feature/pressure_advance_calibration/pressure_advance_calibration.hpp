@@ -10,7 +10,7 @@
 /// The filament pushes on the hotend with a force proportional to the nozzle pressure, which the load
 /// cell measures. The extruder alternates between a low and a high flow rate while parked over the
 /// purge position; the time it takes the pressure to settle after each change is the pressure advance
-/// that compensates it. With a 0.4 mm nozzle, a run takes about 10 s and 17 mm of filament.
+/// that compensates it. With a 0.4 mm nozzle, a run takes 10 to 15 s and 17 to 25 mm of filament.
 namespace pressure_advance_calibration {
 
 /// Load cell sample hook; called from the load cell sample processing context.
@@ -40,7 +40,7 @@ enum class Error : uint8_t {
     measurement_failed,
     /// The load did not follow the flow rate (no filament flow or load cell problem)
     no_signal,
-    /// The individual steps disagree too much
+    /// The response kept drifting, or the individual steps disagree too much
     inconsistent,
     /// The pressure settles too slowly for the test, even with longer steps
     too_slow,
@@ -55,12 +55,14 @@ struct Result {
     Error error = Error::none;
     /// Measured pressure advance [s]; valid when error is Error::none
     float pressure_advance = 0;
-    /// Median time constant of the steps to the high flow rate [s]
+    /// Mean time constant of the steps to the high flow rate [s]
     float tau_rising = 0;
-    /// Median time constant of the steps to the low flow rate [s]
+    /// Mean time constant of the steps to the low flow rate [s]
     float tau_falling = 0;
-    /// Largest relative spread (median absolute deviation / median) of the time constants
-    float spread = 0;
+    /// Standard error of the pressure advance [s]
+    float uncertainty = 0;
+    /// Number of the cycles of a high and a low flow step the result is computed from
+    uint8_t cycles = 0;
     /// Load difference between the flow rates [g]
     float load_step = 0;
     /// Nozzle temperature of the measurement [°C]

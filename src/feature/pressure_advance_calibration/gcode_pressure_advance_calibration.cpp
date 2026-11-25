@@ -52,9 +52,9 @@ bool responded(Phase phase, Response response) {
 void report(const Result &result) {
     std::array<char, 128> buffer;
     if (result.error == Error::none) {
-        snprintf(buffer.data(), buffer.size(), "Pressure advance calibration: %.3f at %d C (rise %.4f s, fall %.4f s, spread %.2f, load step %.0f g)",
-            static_cast<double>(result.pressure_advance), result.nozzle_temperature, static_cast<double>(result.tau_rising),
-            static_cast<double>(result.tau_falling), static_cast<double>(result.spread), static_cast<double>(result.load_step));
+        snprintf(buffer.data(), buffer.size(), "Pressure advance calibration: %.3f +- %.4f at %d C (rise %.4f s, fall %.4f s, %u cycles, load step %.0f g)",
+            static_cast<double>(result.pressure_advance), static_cast<double>(result.uncertainty), result.nozzle_temperature,
+            static_cast<double>(result.tau_rising), static_cast<double>(result.tau_falling), result.cycles, static_cast<double>(result.load_step));
     } else {
         snprintf(buffer.data(), buffer.size(), "Pressure advance calibration failed: %s", pressure_advance_calibration::to_string(result.error));
     }
@@ -209,7 +209,7 @@ bool pressure_advance_calibration::should_offer_after_load() {
  *### M1572: Pressure advance calibration
  *
  * Measures the pressure advance of the loaded filament with the load cell.
- * Parks over the purge position, heats the nozzle and extrudes about 17 mm of filament, alternating
+ * Parks over the purge position, heats the nozzle and extrudes about 20 mm of filament, alternating
  * between a low and a high flow rate. The pressure advance depends on the temperature; measure at the
  * temperature the filament is printed at.
  * The result is printed to the serial line. A saved result stays in use for the loaded filament
