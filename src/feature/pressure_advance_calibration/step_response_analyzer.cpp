@@ -201,6 +201,7 @@ void StepResponseAnalyzer::accumulate(uint32_t time_us, float load) {
         ++period_count;
     }
 
+    const float t = fit_samples;
     for (size_t i = 0; i < lags.size(); ++i) {
         const size_t lag = lags[i];
         if (history_count < lag) {
@@ -210,8 +211,12 @@ void StepResponseAnalyzer::accumulate(uint32_t time_us, float load) {
         LagSums &sums = lag_sums[i];
         sums.sx += x;
         sums.sy += y;
+        sums.st += t;
         sums.sxx += x * x;
         sums.sxy += x * y;
+        sums.stt += t * t;
+        sums.stx += t * x;
+        sums.sty += t * y;
         ++sums.n;
     }
 
@@ -250,10 +255,15 @@ void StepResponseAnalyzer::fit_time_constant(SegmentResult &result) const {
         const float n = sums.n;
         const float sxx = sums.sxx - sums.sx * sums.sx / n;
         const float sxy = sums.sxy - sums.sx * sums.sy / n;
-        if (!(sxx > 0)) {
+        const float stt = sums.stt - sums.st * sums.st / n;
+        const float stx = sums.stx - sums.st * sums.sx / n;
+        const float sty = sums.sty - sums.st * sums.sy / n;
+        const float determinant = sxx * stt - stx * stx;
+        if (!(determinant > 0)) {
             continue;
         }
-        const float tau = tau_from_lag_coefficient(sxy / sxx, lags[i] * period_s);
+        const float r = (sxy * stt - stx * sty) / determinant;
+        const float tau = tau_from_lag_coefficient(r, lags[i] * period_s);
         result.lag_tau_s[i] = tau;
         if (std::isfinite(tau)) {
             taus[tau_count++] = tau;

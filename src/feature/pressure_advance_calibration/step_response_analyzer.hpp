@@ -20,7 +20,9 @@ namespace pressure_advance_calibration {
 /// The time constant is estimated per segment by regressing the load against itself delayed by a fixed
 /// number of samples: for y(t) = F - D * exp(-t / tau), y[i + m] = c + r * y[i] with r = exp(-m * Ts / tau).
 /// This needs neither the exact step time nor the final level, so it is immune to the load cell
-/// latency and to slow drift of the plateau. Several lags are evaluated and the median is taken.
+/// latency. The load also creeps while the melt temperature follows the flow; a drift G * t adds
+/// G * (1 - r) * t to the relation, so the regression takes the sample time as a second regressor.
+/// Several lags are evaluated and the median is taken.
 ///
 /// Samples are fed one at a time; memory use does not depend on the run length.
 ///
@@ -124,12 +126,16 @@ private:
     static constexpr size_t history_size = 32;
     static_assert(lags.back() <= history_size);
 
-    /// Least squares sums of y[i + lag] against y[i]
+    /// Least squares sums of y[i + lag] against y[i] and the sample index t
     struct LagSums {
         float sx;
         float sy;
+        float st;
         float sxx;
         float sxy;
+        float stt;
+        float stx;
+        float sty;
         uint16_t n;
     };
 

@@ -37,6 +37,7 @@ struct SimOptions {
     float accel = 1250.f; ///< extruder acceleration [mm/s^2]
     float noise_g = 1.f; ///< load cell noise standard deviation
     float drift_g_per_s = 0.f; ///< load cell drift
+    float creep_g_per_mm = 0.f; ///< load creep per mm extruded above the mean velocity of the run (melt cooling)
     float timestamp_shift_s = 0.f; ///< error of the sample timestamps
     uint32_t start_time_us = 4'000'000'000u; ///< close to the wrap around of the timer
     size_t drop_every = 0; ///< drop every Nth sample (0 = none)
@@ -58,12 +59,16 @@ void simulate(StepResponseAnalyzer &analyzer, const Nozzle &nozzle, float e_star
 
     std::vector<double> ends;
     double total = 0;
+    double total_duration = 0;
     for (const auto &s : segments) {
         total += s.length_mm;
+        total_duration += s.duration_s;
         ends.push_back(total);
     }
     const double run_end = total + options.final_position_error_mm;
+    const double mean_velocity = total / total_duration;
 
+    double creep = 0;
     double compression = 0; // the melt is relaxed before the run
     double position = 0;
     double velocity = 0;
@@ -95,9 +100,12 @@ void simulate(StepResponseAnalyzer &analyzer, const Nozzle &nozzle, float e_star
         }
         position = std::min(position + velocity * dt, run_end);
         compression += (velocity - nozzle.outflow(compression)) * dt;
+        if (t >= options.idle_before_s && stopped_at < 0) {
+            creep += options.creep_g_per_mm * (velocity - mean_velocity) * dt;
+        }
         t += dt;
 
-        adc_sum += nozzle.k * compression + options.drift_g_per_s * t;
+        adc_sum += nozzle.k * compression + options.drift_g_per_s * t + creep;
         ++adc_count;
         if (t >= next_sample) {
             const float load = static_cast<float>(adc_sum / adc_count) + noise(rng);
@@ -273,6 +281,10 @@ TEST_CASE("pressure_advance_calibration::StepResponseAnalyzer disturbances") {
     }
     SECTION("load cell drift") {
         options.drift_g_per_s = 50.f;
+    }
+    SECTION("melt cooling at the high flow") {
+        // The load creeps by about 8 % of the step during each step
+        options.creep_g_per_mm = 150.f;
     }
     SECTION("late timestamps") {
         options.timestamp_shift_s = 0.006f;
