@@ -54,14 +54,17 @@ namespace {
 
     /// Durations of the flow rate steps. The load has to settle within each step; the step down to the
     /// low flow settles slower.
-    constexpr float prime_duration_s = 0.4f;
     constexpr float high_duration_s = 0.4f;
     constexpr float low_duration_s = 0.6f;
 
-    /// The test repeats cycles of a high and a low flow step, the first one starts with the prime.
-    /// The nozzle may have lost melt before the test (oozing, retraction) and fills up during the first
-    /// cycles. They count as priming until the load difference between the flow rates repeats in two
-    /// consecutive cycles; only the cycles after that are evaluated.
+    /// Steady extrusion at the mean flow rate of the test before its first step. It refills the nozzle,
+    /// which may have lost melt before the test (oozing, retraction), and lets the melt temperature settle
+    /// on the heat the flow takes.
+    constexpr float lead_in_duration_s = 2.5f;
+
+    /// The test repeats cycles of a high and a low flow step after the lead-in. The first cycles count
+    /// as priming until the load difference between the flow rates repeats in two consecutive cycles;
+    /// only the cycles after that are evaluated.
     constexpr int min_priming_cycles = 2;
     constexpr int max_priming_cycles = 5;
     constexpr int measured_cycles = 5;
@@ -92,6 +95,14 @@ namespace {
 
     constexpr uint32_t heating_timeout_ms = 5 * 60 * 1000;
 
+    /// The melt viscosity changes by a few percent per degree, and the heater reports the target reached
+    /// a few degrees off. The test waits until the temperature holds closer to the target.
+    constexpr float stable_temperature_window = 1.f;
+    constexpr uint32_t stable_temperature_ms = 5000;
+
+    /// The test runs anyway when the temperature does not hold that close in this time
+    constexpr uint32_t stable_temperature_timeout_ms = 30000;
+
     /// Lets the position lookback refill after the extruder position reset
     constexpr uint32_t position_settle_ms = 50;
 
@@ -105,7 +116,7 @@ namespace {
     StepResponseAnalyzer analyzer;
     std::atomic<StepResponseAnalyzer *> active_analyzer = nullptr;
 
-    /// All the cycles the test may need; how many of them run depends on the priming
+    /// The lead-in and all the cycles the test may need; how many of them run depends on the priming
     struct Plan {
         std::array<StepResponseAnalyzer::Segment, StepResponseAnalyzer::max_segments> segments;
         size_t count = 0;
@@ -128,15 +139,21 @@ namespace {
         Plan plan;
         plan.high_duration_s = high_duration_s * duration_scale;
         plan.low_duration_s = low_duration_s * duration_scale;
-        plan.add(high_velocity, prime_duration_s);
-        plan.add(low_velocity, plan.low_duration_s);
-        for (int i = 1; i < max_cycles; ++i) {
+        const float mean_velocity = (high_velocity * plan.high_duration_s + low_velocity * plan.low_duration_s) / (plan.high_duration_s + plan.low_duration_s);
+        plan.add(mean_velocity, lead_in_duration_s);
+        for (int i = 0; i < max_cycles; ++i) {
             plan.add(high_velocity, plan.high_duration_s);
             plan.add(low_velocity, plan.low_duration_s);
         }
-        static_assert(2 * max_cycles <= StepResponseAnalyzer::max_segments);
         return plan;
     }
+
+    /// Index of the high flow segment of a cycle, the low flow one follows it.
+    /// Also the number of segments of the lead-in and the cycles before it.
+    constexpr size_t high_segment(int cycle) {
+        return 1 + 2 * static_cast<size_t>(cycle);
+    }
+    static_assert(high_segment(max_cycles) <= StepResponseAnalyzer::max_segments);
 
     void wait_ms(uint32_t ms) {
         const uint32_t start = ticks_ms();
@@ -184,12 +201,12 @@ namespace {
 
     /// Load difference between the high and the low flow step of a cycle [g]
     float cycle_load_step(std::span<const StepResponseAnalyzer::SegmentResult> segments, int cycle) {
-        return segments[2 * cycle].level - segments[2 * cycle + 1].level;
+        return segments[high_segment(cycle)].level - segments[high_segment(cycle) + 1].level;
     }
 
     /// Runs the test moves and feeds the load cell samples to the analyzer. Adds cycles while the
     /// nozzle is still priming, so that the measured cycles follow without a pause.
-    Error measure(const Plan &plan, const Callbacks &callbacks, Run &run) {
+    Error measure(const Plan &plan, const Hotend &hotend, const Callbacks &callbacks, Run &run) {
         planner.synchronize();
 
         // Measure from a fresh origin: the position counter keeps growing and floats would lose resolution
@@ -207,7 +224,7 @@ namespace {
         float queued_duration_s = 0;
         float queued_length_mm = 0;
         const auto queue_cycles = [&](int cycles) {
-            for (; run.segments < std::min<size_t>(2 * cycles, plan.count); ++run.segments) {
+            for (; run.segments < std::min(high_segment(cycles), plan.count); ++run.segments) {
                 const auto &segment = plan.segments[run.segments];
                 queued = queued && mapi::extruder_move(segment.length_mm, segment.length_mm / segment.duration_s);
                 queued_duration_s += segment.duration_s;
@@ -221,7 +238,7 @@ namespace {
         int compared_cycle = min_priming_cycles - 1;
         const auto check_priming = [&] {
             const auto finished = analyzer.results();
-            while (!run.priming_cycles && compared_cycle < max_priming_cycles && finished.size() >= static_cast<size_t>(2 * (compared_cycle + 1))) {
+            while (!run.priming_cycles && compared_cycle < max_priming_cycles && finished.size() >= high_segment(compared_cycle + 1)) {
                 const float previous = cycle_load_step(finished, compared_cycle - 1);
                 const float current = cycle_load_step(finished, compared_cycle);
                 if (std::abs(current - previous) <= primed_load_step_tolerance * std::max(std::abs(previous), std::abs(current))) {
@@ -234,11 +251,18 @@ namespace {
             }
         };
 
+        float min_temperature = INFINITY;
+        float max_temperature = -INFINITY;
+
         const uint32_t start_ms = ticks_ms();
         bool timed_out = false;
         uint8_t progress = 0;
         while (planner.busy()) {
             check_priming();
+            if (const float temperature = hotend.nozzle_temp().value_or(NAN); std::isfinite(temperature)) {
+                min_temperature = std::min(min_temperature, temperature);
+                max_temperature = std::max(max_temperature, temperature);
+            }
             const uint32_t elapsed_ms = ticks_ms() - start_ms;
             if (callbacks.on_progress) {
                 // The run may get longer, the progress must not go back
@@ -260,8 +284,9 @@ namespace {
         loadcell.WaitBarrier();
         analyzer.finish();
 
-        log_info(PressureAdvanceCalibration, "run: %u segments, %.1f s, %.1f mm; samples: gaps %u, unknown positions %u",
-            run.segments, static_cast<double>(queued_duration_s), static_cast<double>(queued_length_mm), analyzer.gaps(), analyzer.unknown_positions());
+        log_info(PressureAdvanceCalibration, "run: %u segments, %.1f s, %.1f mm, nozzle %.1f to %.1f C; samples: gaps %u, unknown positions %u",
+            run.segments, static_cast<double>(queued_duration_s), static_cast<double>(queued_length_mm), static_cast<double>(min_temperature),
+            static_cast<double>(max_temperature), analyzer.gaps(), analyzer.unknown_positions());
 
         if (!queued || timed_out || analyzer.results().size() < run.segments) {
             log_error(PressureAdvanceCalibration, "incomplete run (queued %d, timeout %d, segments %u/%u)", queued, timed_out, analyzer.results().size(), run.segments);
@@ -277,7 +302,7 @@ namespace {
     Result evaluate(const Plan &plan, const Run &run) {
         // The analyzer also finalizes the segment after the last one that ran
         const auto segments = analyzer.results().first(run.segments);
-        const size_t warmup_segments = 2 * static_cast<size_t>(*run.priming_cycles);
+        const size_t warmup_segments = high_segment(*run.priming_cycles);
 
         Steps rising, falling;
         std::array<float, StepResponseAnalyzer::max_segments> noises;
@@ -371,11 +396,12 @@ namespace {
 
         mapi::fully_deretract(feedrates::extruder(feedrates::Extruder::deretract, filament));
 
+        const Hotend &hotend = Hotend::for_tool(tool);
         Result result;
         for (const float duration_scale : { 1.f, slow_retry_scale }) {
             const Plan plan = make_plan(tool, duration_scale);
             Run run;
-            if (const Error error = measure(plan, callbacks, run); error != Error::none) {
+            if (const Error error = measure(plan, hotend, callbacks, run); error != Error::none) {
                 result.error = error;
                 break;
             }
@@ -485,6 +511,22 @@ Result run(std::optional<int16_t> nozzle_temperature, const Callbacks &callbacks
         }
         if (ticks_ms() - heating_start_ms > heating_timeout_ms) {
             return { .error = Error::heating_failed };
+        }
+        idle(true);
+    }
+
+    const uint32_t settling_start_ms = ticks_ms();
+    uint32_t stable_since_ms = settling_start_ms;
+    while (ticks_ms() - stable_since_ms < stable_temperature_ms) {
+        if (!report(Stage::preparing, 0)) {
+            return { .error = Error::aborted };
+        }
+        if (!(std::abs(hotend.nozzle_temp().value_or(NAN) - temperature) <= stable_temperature_window)) {
+            stable_since_ms = ticks_ms();
+        }
+        if (ticks_ms() - settling_start_ms > stable_temperature_timeout_ms) {
+            log_warning(PressureAdvanceCalibration, "nozzle temperature not stable, measuring anyway");
+            break;
         }
         idle(true);
     }

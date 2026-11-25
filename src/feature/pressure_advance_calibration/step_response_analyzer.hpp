@@ -31,7 +31,7 @@ namespace pressure_advance_calibration {
 /// results may be read while the run continues.
 class StepResponseAnalyzer {
 public:
-    static constexpr size_t max_segments = 20;
+    static constexpr size_t max_segments = 32;
 
     /// Delays of the regressions [samples]
     static constexpr std::array<uint8_t, 10> lags { 1, 2, 3, 4, 6, 8, 11, 16, 22, 32 };

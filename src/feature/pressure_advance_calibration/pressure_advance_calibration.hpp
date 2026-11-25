@@ -10,7 +10,7 @@
 /// The filament pushes on the hotend with a force proportional to the nozzle pressure, which the load
 /// cell measures. The extruder alternates between a low and a high flow rate while parked over the
 /// purge position; the time it takes the pressure to settle after each change is the pressure advance
-/// that compensates it. A run takes about 7 s and roughly 15 mm of filament.
+/// that compensates it. With a 0.4 mm nozzle, a run takes about 10 s and 17 mm of filament.
 namespace pressure_advance_calibration {
 
 /// Load cell sample hook; called from the load cell sample processing context.

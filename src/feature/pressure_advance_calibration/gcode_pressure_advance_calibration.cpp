@@ -209,7 +209,7 @@ bool pressure_advance_calibration::should_offer_after_load() {
  *### M1572: Pressure advance calibration
  *
  * Measures the pressure advance of the loaded filament with the load cell.
- * Parks over the purge position, heats the nozzle and extrudes about 15 mm of filament, alternating
+ * Parks over the purge position, heats the nozzle and extrudes about 17 mm of filament, alternating
  * between a low and a high flow rate. The pressure advance depends on the temperature; measure at the
  * temperature the filament is printed at.
  * The result is printed to the serial line. A saved result stays in use for the loaded filament
