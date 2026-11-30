@@ -693,18 +693,31 @@ Result run(std::optional<int16_t> nozzle_temperature, const Callbacks &callbacks
 
     const uint32_t settling_start_ms = ticks_ms();
     uint32_t stable_since_ms = settling_start_ms;
+    float settling_min_temperature = INFINITY;
+    float settling_max_temperature = -INFINITY;
+    bool settled = true;
     while (ticks_ms() - stable_since_ms < stable_temperature_ms) {
         if (!report(Stage::preparing, 0)) {
             return { .error = Error::aborted };
         }
-        if (!(std::abs(hotend.nozzle_temp().value_or(NAN) - temperature) <= stable_temperature_window)) {
+        const float current_temperature = hotend.nozzle_temp().value_or(NAN);
+        settling_min_temperature = std::min(settling_min_temperature, current_temperature);
+        settling_max_temperature = std::max(settling_max_temperature, current_temperature);
+        if (!(std::abs(current_temperature - temperature) <= stable_temperature_window)) {
             stable_since_ms = ticks_ms();
         }
         if (ticks_ms() - settling_start_ms > stable_temperature_timeout_ms) {
-            log_warning(PressureAdvanceCalibration, "nozzle temperature not stable, measuring anyway");
+            settled = false;
             break;
         }
         idle(true);
+    }
+    if (settled) {
+        log_info(PressureAdvanceCalibration, "nozzle temperature stable after %u s, %.1f to %.1f C",
+            static_cast<unsigned>((ticks_ms() - settling_start_ms) / 1000), static_cast<double>(settling_min_temperature), static_cast<double>(settling_max_temperature));
+    } else {
+        log_warning(PressureAdvanceCalibration, "nozzle temperature not stable, %.1f to %.1f C; measuring anyway",
+            static_cast<double>(settling_min_temperature), static_cast<double>(settling_max_temperature));
     }
 
     if (!report(Stage::measuring, 0)) {

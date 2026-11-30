@@ -18,6 +18,7 @@
 #include <fsm/pressure_advance_calibration_phases.hpp>
 #include <logging/log.hpp>
 #include <marlin_server.hpp>
+#include <tool/hotend/hotend.hpp>
 #include <tool_index.hpp>
 
 #include <option/has_mmu2.h>
@@ -68,6 +69,15 @@ public:
     explicit Wizard(std::optional<int16_t> nozzle_temperature)
         : nozzle_temperature(nozzle_temperature) {}
 
+    ~Wizard() {
+        if (held_tool) {
+            Hotend::for_tool(*held_tool).set_nozzle_target_temp(target_before_holding);
+        }
+    }
+
+    Wizard(const Wizard &) = delete;
+    Wizard &operator=(const Wizard &) = delete;
+
     void run() {
         Phase phase = Phase::intro;
         while (phase != Phase::finish) {
@@ -82,6 +92,10 @@ private:
     /// Result of the last measurement, saved only when confirmed
     float pressure_advance = 0;
     int16_t measured_temperature = 0;
+    /// Until the wizard ends, the nozzle stays at the temperature of the last measurement: a retry would
+    /// reheat it otherwise, and the measurement would wait for the overshoot to settle
+    std::optional<PhysicalToolIndex> held_tool;
+    Hotend::TargetTemperature target_before_holding = 0;
 
     void change(Phase phase) {
         marlin_server::fsm_change(phase, fsm::serialize_data(data));
@@ -154,6 +168,7 @@ private:
             },
         };
         const Result result = pressure_advance_calibration::run(nozzle_temperature, callbacks);
+        hold_temperature(result.nozzle_temperature);
         report(result);
 
         switch (result.error) {
@@ -170,6 +185,19 @@ private:
             change(Phase::failed);
             return Phase::failed;
         }
+    }
+
+    /// @param temperature of the measurement [°C]; 0 when it ended before measuring
+    void hold_temperature(int16_t temperature) {
+        const auto tool = PhysicalToolIndex::currently_selected_opt();
+        if (temperature <= 0 || !tool) {
+            return;
+        }
+        if (!held_tool) {
+            held_tool = tool;
+            target_before_holding = Hotend::for_tool(*tool).nozzle_target_temp();
+        }
+        Hotend::for_tool(*held_tool).set_nozzle_target_temp(temperature);
     }
 };
 
