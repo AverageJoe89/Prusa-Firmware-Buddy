@@ -68,8 +68,8 @@ namespace {
     constexpr int min_measured_cycles = 5;
     constexpr int max_cycles = 12;
 
-    /// Cycles queued beyond the running one; the next decision comes before they run out
-    constexpr int cycles_queued_ahead = 1;
+    /// Cycles queued beyond the running one; the next decision comes well before they run out
+    constexpr int cycles_queued_ahead = 2;
 
     /// Relative standard error of the result at which the test stops adding cycles
     constexpr float target_uncertainty = 0.02f;
@@ -363,6 +363,8 @@ namespace {
     struct Run {
         /// Number of segments of the plan that ran
         size_t segments = 0;
+        /// How many times further cycles were queued after the planner had run out of moves
+        uint8_t refills_of_empty_queue = 0;
     };
 
     /// Runs the test moves and feeds the load cell samples to the analyzer. Adds cycles until the
@@ -385,11 +387,20 @@ namespace {
         float queued_duration_s = 0;
         float queued_length_mm = 0;
         const auto queue_cycles = [&](int cycles) {
+            const size_t first_segment = run.segments;
+            if (first_segment > 0 && planner.movesplanned() == 0) {
+                ++run.refills_of_empty_queue;
+            }
             for (; run.segments < std::min(high_segment(cycles), plan.count); ++run.segments) {
                 const auto &segment = plan.segments[run.segments];
                 queued = queued && mapi::extruder_move(segment.length_mm, segment.length_mm / segment.duration_s);
                 queued_duration_s += segment.duration_s;
                 queued_length_mm += segment.length_mm;
+            }
+            if (run.segments > first_segment) {
+                // A move queued into an empty planner waits for more moves before it starts, which would
+                // stop the flow between two steps
+                planner.start_moving();
             }
         };
         // The first cycle is not evaluated
@@ -453,9 +464,9 @@ namespace {
         loadcell.WaitBarrier();
         analyzer.finish();
 
-        log_info(PressureAdvanceCalibration, "run: %u segments, %.1f s, %.1f mm, nozzle %.1f to %.1f C; samples: gaps %u, unknown positions %u",
+        log_info(PressureAdvanceCalibration, "run: %u segments, %.1f s, %.1f mm, nozzle %.1f to %.1f C; samples: gaps %u, unknown positions %u; refills of empty queue %u",
             run.segments, static_cast<double>(queued_duration_s), static_cast<double>(queued_length_mm), static_cast<double>(min_temperature),
-            static_cast<double>(max_temperature), analyzer.gaps(), analyzer.unknown_positions());
+            static_cast<double>(max_temperature), analyzer.gaps(), analyzer.unknown_positions(), run.refills_of_empty_queue);
 
         if (!queued || timed_out || analyzer.results().size() < run.segments) {
             log_error(PressureAdvanceCalibration, "incomplete run (queued %d, timeout %d, segments %u/%u)", queued, timed_out, analyzer.results().size(), run.segments);
